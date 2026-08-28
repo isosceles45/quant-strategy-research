@@ -9,19 +9,22 @@ A quantitative strategy research platform that validates, stress-tests, and prod
 ## Table of Contents
 
 - [What This Project Does](#what-this-project-does)
+- [What This Project Found](#what-this-project-found)
 - [Why This Is Different From a Typical Backtester](#why-this-is-different-from-a-typical-backtester)
 - [Trading 101 — For Non-Finance Readers](#trading-101--for-non-finance-readers)
 - [The Five Core Modules](#the-five-core-modules)
   - [1. Strategy Engine](#1-strategy-engine)
   - [2. Execution Simulator](#2-execution-simulator)
   - [3. Walk-Forward Validation](#3-walk-forward-validation)
-  - [4. Regime Detection (HMM)](#4-regime-detection-hmm)
+  - [4. Regime Detection (HMM)](#4-regime-detection-hidden-markov-model)
   - [5. Monte Carlo Simulation](#5-monte-carlo-simulation)
 - [Performance Metrics](#performance-metrics)
 - [Statistical Tests](#statistical-tests)
 - [AI / ML Concepts Used](#ai--ml-concepts-used)
+- [How the Verdict Is Decided](#how-the-verdict-is-decided)
 - [Sample Report Output](#sample-report-output)
 - [Project Structure](#project-structure)
+- [The `backtest.py` Engine](#the-backtestpy-engine)
 - [Getting Started](#getting-started)
 - [Configuration](#configuration)
 - [Tech Stack](#tech-stack)
@@ -46,6 +49,40 @@ This is not a tutorial or toy project. Every component mirrors what a quantitati
 
 ---
 
+## What This Project Found
+
+The honest answer, for the strategies implemented here, is **none of them work**. That is the
+result, and it is worth stating up front rather than burying.
+
+Running the full validation across five liquid NSE large caps (RELIANCE, TCS, INFY, HDFCBANK, ITC)
+against all three strategies — 15 combinations:
+
+| Measure | Result |
+|---|---|
+| Positive full-sample Sharpe | **1 of 15** |
+| Positive walk-forward out-of-sample Sharpe | **4 of 15** |
+| Profitable after 0.1% brokerage | **2 of 15** |
+
+**The single most instructive row in that sweep:**
+
+| Ticker | Strategy | CAGR | Sharpe | Out-of-sample Sharpe |
+|---|---|---|---|---|
+| ITC.NS | MA Crossover | **+12.6%** | **+0.50** | **-1.44** |
+
+ITC with a moving-average crossover is the *best-looking* configuration in the entire sweep — the
+only one with a positive Sharpe, a healthy 12.6% CAGR. It also has the **worst out-of-sample
+Sharpe of all fifteen**. A conventional backtester would have shown you that equity curve and
+stopped, and you would have deployed it.
+
+That inversion is the whole point of this repository. The strategies are textbook and
+well-arbitraged; the value here is in the machinery that proves it, rather than in any signal.
+
+**Why the default example fails.** MACD on RELIANCE generates **+10.75%** before costs and
+**-0.45%** after them. The gross edge is real. It is simply smaller than the brokerage required to
+harvest it across 53 round trips — a conclusion no equity curve alone would have surfaced.
+
+---
+
 ## Why This Is Different From a Typical Backtester
 
 Most backtesting tools show you a profit/loss curve and stop there. That curve answers exactly one question: *"Did this strategy make money on historical data?"*
@@ -61,8 +98,9 @@ The right questions are:
 | Does it work in all market conditions, or only in bull markets? | Regime Detection |
 | Does it survive real trading costs? | Transaction Cost Sensitivity |
 | Are the returns statistically meaningful, or just noise? | t-Test on Returns |
+| Did we only find this by trying hundreds of variations? | Deflated Sharpe Ratio |
 
-This platform asks and answers all five questions, then compiles the results into a research report that gives a final **verdict**.
+This platform asks and answers all six questions, then compiles the results into a research report that gives a final **verdict**.
 
 ---
 
@@ -108,6 +146,12 @@ The Sharpe Ratio is the most widely used measure of risk-adjusted return: how mu
 ---
 
 ## The Five Core Modules
+
+These five cover the analytical core, implemented in notebooks 01–05. The remaining three phases
+are documented in their own sections: **parameter optimisation (06)** under
+[AI / ML Concepts Used](#ai--ml-concepts-used), **statistical tests and cost sensitivity (07)**
+under [Statistical Tests](#statistical-tests), and **report generation (08)** under
+[How the Verdict Is Decided](#how-the-verdict-is-decided).
 
 ### 1. Strategy Engine
 
@@ -439,6 +483,38 @@ This finds good parameters in 150 trials instead of 1,000+ — and does so intel
 
 ---
 
+## How the Verdict Is Decided
+
+The report ends in a verdict, and that verdict is **computed, not written**. Notebook 08 evaluates
+eight criteria against the saved artifacts and counts how many pass. Change the ticker or strategy
+and the conclusion recomputes — no prose is edited by hand.
+
+| # | Criterion | Passes when |
+|---|---|---|
+| 1 | Beats the benchmark | Strategy CAGR exceeds Nifty 50 CAGR |
+| 2 | Positive out-of-sample Sharpe | Walk-forward mean OOS Sharpe > 0 |
+| 3 | Survives without material degradation | OOS Sharpe positive **and** absolute drop < 0.3 |
+| 4 | Distinguishable from noise | t-test on daily returns gives p < 0.05 |
+| 5 | Clears the multiple-testing threshold | Best Sharpe found exceeds the deflated-Sharpe bar |
+| 6 | Profitable at realistic costs | Break-even brokerage above the rate actually paid |
+| 7 | Acceptable probability of ruin | Bootstrap probability of ruin < 5% |
+| 8 | Tuning adds out-of-sample value | Tuned OOS Sharpe beats untuned defaults |
+
+**How the count maps to a verdict:**
+
+| Criteria passed | Verdict |
+|---|---|
+| 7–8 | `DEPLOY` |
+| 5–6 | `DEPLOY WITH CONDITIONS` |
+| 3–4 | `DO NOT DEPLOY - FURTHER RESEARCH` |
+| 0–2 | `DO NOT DEPLOY` |
+
+Criteria 5 and 8 are the two most projects omit, and they are the two that most often fail.
+Criterion 8 is deliberately adversarial: it asks whether all the optimisation machinery earned its
+keep, and answers honestly when it did not.
+
+---
+
 ## Sample Report Output
 
 The report below is the **actual output** of running this pipeline on the default configuration
@@ -602,6 +678,55 @@ decision was made — the look-ahead bias this project exists to detect.
 
 ---
 
+## The `backtest.py` Engine
+
+Everything the notebooks share lives here. You can use it directly without touching a notebook:
+
+```python
+import config, backtest as bt
+import yfinance as yf, pandas as pd
+
+raw = yf.download("TCS.NS", start="2021-01-01", end="2026-06-01",
+                  auto_adjust=True, progress=False)
+if isinstance(raw.columns, pd.MultiIndex):
+    raw.columns = raw.columns.get_level_values(0)
+df = raw[['Open', 'High', 'Low', 'Close', 'Volume']].ffill().dropna()
+
+result = bt.run_backtest(df, strategy="MACD", params={'fast': 12, 'slow': 26, 'signal': 9})
+print(result['metrics']['sharpe'], result['metrics']['total_return'])
+print(result['trades'].head())
+```
+
+### Main entry points
+
+| Function | Purpose |
+|---|---|
+| `run_backtest(df, strategy, params, signals=None, bench=None, ...)` | Signals → trades → metrics in one call. Returns `{signals, portfolio, trades, metrics}`. |
+| `generate_signals(df, strategy, params)` | Dispatch to a strategy by name with an arbitrary parameter dict. Returns `(signals, indicators)`. |
+| `simulate(df, signals, ...)` | Execution simulator. Returns `(portfolio, trades)` DataFrames. |
+| `compute_metrics(portfolio, trades, bench, ...)` | The full metric set as a dict. |
+
+### Walk-forward helpers
+
+| Function | Purpose |
+|---|---|
+| `walk_forward_windows(index, train_months, test_months)` | Rolling train/test date bounds. Only complete windows are returned. |
+| `param_combinations(strategy)` | Every valid parameter dict from the grid, invalid combinations excluded. |
+| `signal_cache(df, strategy, combos)` | Pre-generate signals per parameter set over full history. |
+| `optimize_params(df, cache, lo, hi, objective)` | Grid-search one window. Returns `(best_params, best_score, table, best_index)`. |
+| `evaluate_window(df, signals, lo, hi, bench)` | Backtest one date-bounded slice; returns the metrics dict. |
+
+### Two behaviours worth knowing
+
+**Pass `signals=` when backtesting a slice.** Generating signals on a short window restarts
+indicator warmup and silently drops early trades. Generate over full history, then slice — every
+indicator here is backward-looking, so this is mathematically identical and avoids the gap.
+
+**Metrics return `NaN`, not exceptions, when no trades close.** Short walk-forward windows routinely
+contain zero trades. The engine treats that as a legitimate result so a sweep never dies partway.
+
+---
+
 ## Getting Started
 
 ### Prerequisites
@@ -644,6 +769,35 @@ Run notebooks **in order**, one phase at a time:
 7. `07_statistical_tests.ipynb` → statistical significance and cost analysis
 8. `08_report_generation.ipynb` → final PDF report
 
+The final notebook writes `report/strategy_research_report.pdf`.
+
+### Running the whole pipeline headless
+
+```bash
+for nb in 0*.ipynb; do
+  jupyter nbconvert --to notebook --execute --inplace "$nb" || break
+done
+```
+
+The full run takes roughly two to three minutes. `data/` and `report/` are gitignored and are
+regenerated from scratch every time, so deleting them is always safe — there is no dataset to
+download and nothing to lose.
+
+### Three things that will trip you up
+
+**1. After changing `TICKER`, re-run notebook 01 first.** Every downstream notebook reads
+`data/prices.pkl`. If you change the ticker and jump straight to 02, you will silently analyse the
+*old* instrument's prices.
+
+**2. Low-turnover configurations produce meaningless statistics.** RSI generates only 2–6 trades on
+most large caps over five years. With that few, walk-forward windows contain zero or one trade,
+Monte Carlo resamples the same handful repeatedly, and the t-test has no power. The notebooks warn
+you when the sample is under 30 trades, but prefer a configuration with 30+ before drawing
+conclusions. MACD (roughly 50 trades) is the safest default.
+
+**3. An internet connection is required.** Prices are fetched live from Yahoo Finance via
+`yfinance` at runtime. There is no API key and no stored dataset, but there is also no offline mode.
+
 ---
 
 ## Configuration
@@ -651,18 +805,51 @@ Run notebooks **in order**, one phase at a time:
 All settings are controlled from a single file: **`config.py`**
 
 ```python
-TICKER         = "RELIANCE.NS"    # Stock ticker (Yahoo Finance format)
-BENCHMARK      = "^NSEI"          # Nifty 50
-START_DATE     = "2021-01-01"
-END_DATE       = "2026-06-01"
-STRATEGY       = "RSI"            # "MA" | "RSI" | "MACD"
-INITIAL_CAPITAL = 100_000         # Starting capital in INR
-BROKERAGE      = 0.001            # 0.1% per trade
-SLIPPAGE       = 0.0005           # 0.05% per trade
-RISK_FREE_RATE = 0.06             # 6% India risk-free rate
+# --- Instrument & Period ---
+TICKER          = "RELIANCE.NS"   # Any Yahoo Finance symbol
+BENCHMARK       = "^NSEI"         # Nifty 50
+START_DATE      = "2021-01-01"
+END_DATE        = "2026-06-01"
+
+# --- Execution ---
+INITIAL_CAPITAL = 100_000         # INR
+BROKERAGE       = 0.001           # 0.1% per leg
+SLIPPAGE        = 0.0005          # 0.05% per leg
+RISK_FREE_RATE  = 0.06            # 6% annualised (India)
+
+# --- Strategy Selection ---
+STRATEGY        = "MACD"          # "MA" | "RSI" | "MACD"
+
+# --- Strategy Parameters ---
+MA_SHORT, MA_LONG              = 20, 50
+RSI_PERIOD                     = 14
+RSI_OVERSOLD, RSI_OVERBOUGHT   = 30, 70
+MACD_FAST, MACD_SLOW, MACD_SIGNAL = 12, 26, 9
+
+# --- Walk-Forward Validation ---
+WF_TRAIN_MONTHS = 18
+WF_TEST_MONTHS  = 6
+
+# --- Regime Detection (HMM) ---
+HMM_STATES      = 3               # Bull / Choppy / Bear
+HMM_VOL_WINDOW  = 20              # Rolling window for the volatility feature
+HMM_ITERATIONS  = 1000            # Max EM iterations
+RANDOM_SEED     = 42              # Fixes HMM init — EM is stochastic
+
+# --- Monte Carlo ---
+MC_SIMULATIONS    = 10_000
+MC_RUIN_THRESHOLD = 0.50          # Below 50% of starting capital counts as ruin
+
+# --- Parameter Optimization ---
+OPTUNA_TRIALS   = 150
 ```
 
 Change `TICKER` and `STRATEGY` to analyse any stock with any strategy. No other files need to be modified.
+
+**Note on `RANDOM_SEED`.** It fixes the HMM's initialisation for reproducibility, but notebook 04
+does *not* rely on it alone — it fits from 20 different starting points and keeps the best
+log-likelihood, because a single seed can land on a degenerate solution. See
+[Regime Detection](#4-regime-detection-hidden-markov-model).
 
 **Example:** To analyse TCS with MACD:
 ```python
