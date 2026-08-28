@@ -493,7 +493,7 @@ quant-strategy-research/
 
 ```bash
 # Clone the repository
-git clone https://github.com/YOUR_USERNAME/quant-strategy-research.git
+git clone https://github.com/isosceles45/quant-strategy-research.git
 cd quant-strategy-research
 
 # (Optional) Create and activate a virtual environment
