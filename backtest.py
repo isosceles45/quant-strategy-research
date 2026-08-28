@@ -334,3 +334,109 @@ def run_backtest(df, strategy=None, params=None, signals=None, bench=None,
     metrics = compute_metrics(portfolio, trades, bench, risk_free_rate)
     return {'signals': signals, 'portfolio': portfolio,
             'trades': trades, 'metrics': metrics}
+
+
+# ─────────────────────────────────────────────
+# Parameter search space
+# Grids are used by walk-forward (03); notebook 06 samples the same
+# ranges continuously via Optuna.
+# ─────────────────────────────────────────────
+PARAM_GRIDS = {
+    'MA':   {'short': [5, 10, 15, 20, 30], 'long': [40, 50, 60, 100, 150, 200]},
+    'RSI':  {'period': [7, 14, 21], 'oversold': [20, 25, 30, 35],
+             'overbought': [65, 70, 75, 80]},
+    'MACD': {'fast': [8, 12, 16], 'slow': [21, 26, 34], 'signal': [7, 9, 12]},
+}
+
+# Combinations that are structurally invalid regardless of data.
+PARAM_CONSTRAINTS = {
+    'MA':   lambda p: p['short'] < p['long'],
+    'RSI':  lambda p: p['oversold'] < p['overbought'],
+    'MACD': lambda p: p['fast'] < p['slow'],
+}
+
+
+def param_combinations(strategy=None):
+    """Every valid parameter dict for a strategy's grid."""
+    from itertools import product
+    strategy = strategy or config.STRATEGY
+    grid = PARAM_GRIDS[strategy]
+    keys = list(grid)
+    ok = PARAM_CONSTRAINTS.get(strategy, lambda p: True)
+    return [dict(zip(keys, v)) for v in product(*(grid[k] for k in keys))
+            if ok(dict(zip(keys, v)))]
+
+
+# ─────────────────────────────────────────────
+# Walk-forward scaffolding
+# ─────────────────────────────────────────────
+def walk_forward_windows(index, train_months=config.WF_TRAIN_MONTHS,
+                         test_months=config.WF_TEST_MONTHS):
+    """Rolling (train_slice, test_slice) date bounds stepping by test_months.
+
+    Only windows with a complete test period are returned — a truncated final
+    window would report an out-of-sample Sharpe over a shorter horizon and
+    is not comparable to the others.
+    """
+    start, end = index[0], index[-1]
+    windows = []
+    train_start = start
+
+    while True:
+        train_end = train_start + pd.DateOffset(months=train_months)
+        test_end = train_end + pd.DateOffset(months=test_months)
+        if test_end > end:
+            break
+        windows.append({
+            'train_start': train_start, 'train_end': train_end,
+            'test_start': train_end, 'test_end': test_end,
+        })
+        train_start = train_start + pd.DateOffset(months=test_months)
+    return windows
+
+
+def signal_cache(df, strategy, combos):
+    """Pre-generate signals over full history for each parameter set.
+
+    All indicators here are backward-looking, so computing them once over the
+    whole series and slicing is identical to recomputing per window — and far
+    cheaper. Slicing after generation also preserves indicator warmup, which
+    regenerating on a short window would silently discard.
+    """
+    return [(p, generate_signals(df, strategy, p)[0]) for p in combos]
+
+
+def evaluate_window(df, signals, lo, hi, bench=None, **kw):
+    """Backtest a single date-bounded slice. Returns the metrics dict."""
+    mask = (df.index >= lo) & (df.index < hi)
+    sub = df.loc[mask]
+    if len(sub) < 2:
+        return None
+    b = bench.loc[bench.index.isin(sub.index)] if bench is not None else None
+    return run_backtest(sub, signals=signals.loc[mask], bench=b, **kw)['metrics']
+
+
+def optimize_params(df, cache, lo, hi, objective='sharpe', bench=None):
+    """Grid-search the cached parameter sets over one window.
+
+    Returns (best_params, best_score, all_scores, best_index) where
+    best_index indexes into ``cache``, giving the caller the winning
+    signal series without re-deriving it. Windows in which a
+    parameter set closes no trades score as -inf rather than NaN, so they
+    are never selected as the winner.
+    """
+    scores = []
+    for params, sig in cache:
+        m = evaluate_window(df, sig, lo, hi, bench)
+        val = -np.inf if m is None else m.get(objective, np.nan)
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            val = -np.inf
+        scores.append({**params, objective: val,
+                       'n_trades': 0 if m is None else m['n_trades']})
+    table = pd.DataFrame(scores)
+    best_idx = int(table[objective].idxmax())
+    # Read params from the cache, not the DataFrame — a mixed-dtype frame
+    # would upcast integer periods to float and break `int()` assumptions
+    # downstream.
+    best = dict(cache[best_idx][0])
+    return best, float(table[objective].iloc[best_idx]), table, best_idx
