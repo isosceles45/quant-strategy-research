@@ -206,6 +206,19 @@ Window 3:                     [Train: Jan 2022–Jun 2023] [Test: Jul 2023–Dec
 
 If degradation > 40%, the strategy is likely overfitting.
 
+> **A caveat the implementation handles.** That ratio is only meaningful when the in-sample Sharpe
+> is positive and not near zero. If it is negative the denominator flips the sign, and severe
+> degradation prints as a *negative* percentage. If it is near zero the ratio explodes toward
+> infinity on an economically trivial difference. Notebook 03 therefore computes the percentage
+> only when in-sample Sharpe exceeds 0.1, and otherwise reports the **absolute drop**
+> (`IS - OOS`), which stays interpretable in every case. The overfitting verdict never depends
+> on the ratio.
+
+**Also checked — does tuning beat not tuning?** Each test window is additionally evaluated using
+the untouched default parameters from `config.py`. If the parameter search cannot beat the untuned
+defaults out of sample, the search is fitting noise rather than finding signal. This control turns
+out to be the single most informative diagnostic in the whole pipeline.
+
 > **Reference:** [QuantStart — Walk-Forward Optimisation](https://www.quantstart.com/articles/walk-forward-analysis/)
 
 ---
@@ -246,6 +259,23 @@ A **Hidden Markov Model** is an unsupervised machine learning algorithm that fin
 
 **Crucially — the model discovers regime boundaries from data. We never tell it what a "bull market" looks like.** This is unsupervised learning.
 
+> **Expectation-Maximisation needs restarts.** An HMM is fitted by EM, which converges to a *local*
+> optimum determined by where it starts. This is not a numerical footnote. On this dataset a single
+> fixed seed converges to a degenerate solution that reports `converged: True` while two of its
+> three states have a self-transition probability near 0.06 — meaning they flip almost every day.
+> That is not a regime, it is a relabelling of individual days, and it silently corrupts every
+> number downstream. Notebook 04 fits from 20 starting points, keeps the highest log-likelihood,
+> and plots seed against likelihood so the failure mode is visible rather than assumed away. The
+> diagnostic to watch is the **transition matrix diagonal**: real regimes persist for weeks.
+
+> **A look-ahead caveat.** The model is fitted on the full sample, so the regime assigned to any
+> given day is informed by data from after that day. That is fine for the diagnostic question
+> *"when did this strategy work?"*, but it does **not** license the conclusion *"deploy only in
+> bull regimes"* — in live trading you would not know today's regime today. Notebook 04 quantifies
+> the gap by refitting on the first 60% of history and comparing labels: they agree on only 83.5%
+> of subsequent days. A tradeable regime filter would need the HMM refitted walk-forward, exactly
+> as notebook 03 does for parameters.
+
 **What it produces:**
 ```
 Low-volatility bull:   Sharpe 1.8 | Win Rate 67%  ✓ Deploy here
@@ -274,20 +304,39 @@ A strategy's average return hides enormous variation in *path*. Consider two str
 
 Both look identical on a simple return metric. But Strategy A is far more dangerous — a bad run early can force you to stop trading before the recoveries arrive.
 
-#### What Monte Carlo Simulation Does
+#### Two Questions, Two Methods
 
-1. Take the sequence of actual trade returns from the backtest
-2. Shuffle it randomly **10,000 times** — each shuffle is a plausible alternative history where the same trades happened in a different order
-3. Simulate a portfolio for each of the 10,000 shuffled sequences
-4. Build a distribution of outcomes
+These are easy to conflate, and they are not interchangeable:
+
+| Question | Method | What varies |
+|---|---|---|
+| Could a bad run have wiped me out before the good trades arrived? | **Permutation** — reshuffle the actual trades | The *path* |
+| How different could the final outcome plausibly have been? | **Bootstrap** — resample trades with replacement | The *outcome* |
+
+**Why reshuffling alone is not enough.** It is tempting to shuffle the trade sequence 10,000 times
+and report percentiles of the final equity. That cannot work. Compounding is commutative — the
+terminal value is `initial × Π(1 + rᵢ)`, and a product does not depend on order — so *every*
+reshuffle of the same trades ends on exactly the same number. The percentile table would print
+one value three times. Notebook 05 demonstrates this empirically rather than asserting it, and
+reports the measured spread across all permutations (`Rs 0.000000`).
+
+So the two methods split the work:
+
+1. **Permutation** — reshuffle the realised trades 10,000 times. Terminal value is invariant, but
+   the *route* is not, so this is the correct tool for **path risk**: maximum drawdown, and the
+   probability of ruin.
+2. **Bootstrap** — resample the trades *with replacement* 10,000 times. Each run draws a different
+   multiset, so some histories contain more winners than actually occurred and some fewer. This is
+   what produces genuine dispersion, and it is the basis for the **outcome percentiles**.
 
 **What it reveals:**
-- **Median outcome:** The "expected" result across all simulations
-- **90th percentile:** Lucky scenario (good sequence of returns)
-- **10th percentile:** Unlucky scenario (bad sequence of returns)
-- **Probability of ruin:** Percentage of simulations where the portfolio dropped below 50% of starting capital
+- **Median outcome** and the **10th / 90th percentiles** — from bootstrap
+- **Probability of a loss** — share of bootstrap runs finishing below starting capital
+- **Probability of ruin** — share of runs whose equity dropped below 50% of starting capital
+- **Percentile rank of the actual backtest** — was the realised history a lucky draw or an ordinary one?
 
-A strategy where 20% of random simulations result in ruin is a *very different strategy* from one where 2% do — even if the average return is identical.
+A strategy where 20% of simulations end in ruin is a *very different strategy* from one where 2% do,
+even if the average return is identical.
 
 > **Reference:** [Quantopian — Monte Carlo for Trading Strategies](https://blog.quantopian.com/a-tear-sheet-approach-to-algorithmic-trading/)
 
@@ -312,10 +361,28 @@ A strategy where 20% of random simulations result in ruin is a *very different s
 ## Statistical Tests
 
 ### Overfitting Detection
-Compares in-sample vs out-of-sample Sharpe from walk-forward validation. Flags if degradation > 40%.
+Compares in-sample vs out-of-sample Sharpe from walk-forward validation, and checks whether the
+parameter search beat the untuned defaults out of sample.
 
 ```
-Output: "Moderate overfitting risk. Out-of-sample Sharpe degraded by 37%."
+Output: "Mean out-of-sample Sharpe is negative (-0.565) — the tuned strategy
+         underperformed the risk-free rate."
+```
+
+### Multiple-Comparisons Correction (Deflated Sharpe Ratio)
+
+Every result above treats the strategy as though it were the only one ever examined. It was not —
+the pipeline evaluates a parameter grid on each walk-forward window and runs Optuna studies on top.
+Searching many configurations and reporting the best one **inflates the winner**, because the
+maximum of many noisy estimates is biased upward even when every candidate is worthless.
+
+The **Deflated Sharpe Ratio** (Bailey & López de Prado) computes the highest Sharpe you would
+expect from `N` trials of a strategy with no edge at all. A result only counts as evidence if it
+clears that bar.
+
+```
+Output: "Across 1,389 configurations, chance alone would produce Sharpe 1.75.
+         Best observed: 0.99. No evidence of a genuine edge."
 ```
 
 ### Return Significance (t-Test)
@@ -348,8 +415,10 @@ A strategy with a break-even cost of 0.22% and realistic costs of 0.12% has a th
 |---|---|---|---|
 | **Hidden Markov Models** | Regime detection — unsupervised discovery of market states | `hmmlearn` | Unsupervised ML |
 | **Bayesian Optimisation** | Parameter search — learns which parameter regions are promising | `optuna` | Black-box optimisation |
-| **Monte Carlo Simulation** | Risk modelling — builds outcome distributions via random sampling | `numpy` | Stochastic simulation |
+| **Monte Carlo Simulation** | Path risk — permutation of the realised trade sequence | `numpy` | Stochastic simulation |
+| **Bootstrap Resampling** | Outcome dispersion — resampling trades with replacement | `numpy` | Non-parametric inference |
 | **Statistical Hypothesis Testing** | Return significance — tests if returns differ from zero | `scipy.stats` | Frequentist statistics |
+| **Deflated Sharpe Ratio** | Multiple-comparisons correction across all configurations tried | `scipy.stats` | Selection-bias adjustment |
 | **Time Series Cross-Validation** | Walk-forward — prevents look-ahead bias | `pandas` | CV methodology |
 
 ### Deep Dive: Bayesian Optimisation vs Grid Search
@@ -372,72 +441,104 @@ This finds good parameters in 150 trials instead of 1,000+ — and does so intel
 
 ## Sample Report Output
 
+The report below is the **actual output** of running this pipeline on the default configuration
+(`STRATEGY = "MACD"`, `TICKER = "RELIANCE.NS"`, Jan 2021 – Jun 2026). Nothing here is illustrative
+— every figure is produced by notebooks 01–08 and regenerates if you change `config.py`.
+
+The verdict is negative. That is the platform working as intended: it was built to answer whether
+a strategy is genuinely good, and the honest answer for this one is no.
+
 ```
 STRATEGY RESEARCH REPORT
 ════════════════════════════════════════════
-Strategy:    RSI Mean Reversion
+Strategy:    MACD Signal Crossover
 Instrument:  RELIANCE.NS
-Period:      Jan 2021 – Jun 2026
-Generated:   [date]
+Benchmark:   ^NSEI (Nifty 50)
+Period:      2021-01-01 to 2026-05-29
 
-EXECUTIVE SUMMARY
-────────────────
-Strategy shows positive but fragile alpha. Performs well in
-low-volatility bull regimes. Breaks down significantly in
-high-volatility periods. Not recommended without regime filter.
+VERDICT: DO NOT DEPLOY                (0 of 8 criteria satisfied)
+────────────────────────────────────────────
+No evidence of an edge that survives out-of-sample
+testing and real transaction costs.
 
-IN-SAMPLE PERFORMANCE
-─────────────────────
-CAGR: 18.3% | Sharpe: 1.42 | Max Drawdown: -14.2%
-Win Rate: 61% | Total Trades: 34
+FULL-SAMPLE PERFORMANCE
+────────────────────────────────────────────
+                    Strategy      Nifty 50
+Total return          -0.45%       +67.98%
+CAGR                  -0.08%       +10.07%
+Sharpe                -0.282         0.349
+Max drawdown         -32.95%       -17.23%
+Win rate              26.42%             -
+Total trades              53             -
+Total costs       Rs 12,154             -
 
-OUT-OF-SAMPLE PERFORMANCE (Walk-Forward)
-─────────────────────────────────────────
-CAGR: 11.1% | Sharpe: 0.89 | Max Drawdown: -19.7%
-Win Rate: 52% | Sharpe Degradation: 37%
+WALK-FORWARD VALIDATION (7 windows, 18mo/6mo)
+────────────────────────────────────────────
+Mean in-sample Sharpe          0.057
+Mean out-of-sample Sharpe     -0.565
+Absolute drop                  0.621
+Degradation %              undefined  (IS Sharpe near zero)
+Stitched OOS CAGR             -1.94%
+Windows with positive OOS      3 / 7
+Grid search beat defaults      2 / 7
 
-OVERFITTING ASSESSMENT
-──────────────────────
-Moderate overfitting risk detected.
-Out-of-sample Sharpe degraded by 37%.
+REGIME ANALYSIS (Gaussian HMM, 3 states)
+────────────────────────────────────────────
+Bull / High-Vol      21.5% of days   Sharpe  1.07   Win 46.7%
+Sideways / Low-Vol   44.6% of days   Sharpe -0.31   Win 20.0%
+Bear / Mid-Vol       33.9% of days   Sharpe -1.39   Win 17.6%
+
+The edge is real but concentrated: it exists only in high-volatility
+bull runs and is given back entirely elsewhere.
+
+MONTE CARLO (10,000 simulations, 53 trades)
+────────────────────────────────────────────
+90th percentile        Rs 164,989      +64.99%
+Median                 Rs  98,670       -1.33%
+10th percentile        Rs  61,155      -38.84%
+Actual backtest        Rs  99,553       -0.45%  (51st pctile)
+Probability of a loss      51.40%
+Probability of ruin         5.11%
+Permutation spread     Rs 0.000000  (order cannot change the total)
+
+PARAMETER OPTIMISATION (Optuna, 150 trials/study)
+────────────────────────────────────────────
+                    Mean IS      Mean OOS
+Untuned defaults          -        -0.510
+Grid search           0.057        -0.565
+Bayesian (Optuna)     0.444        -0.677
+
+The better optimiser found better in-sample parameters and
+converted none of it out of sample. Extra search power went
+entirely into fitting noise.
 
 STATISTICAL SIGNIFICANCE
-─────────────────────────
-Returns are statistically significant at 95% confidence.
-t-statistic: 2.31 | p-value: 0.021
+────────────────────────────────────────────
+Daily returns      t =  0.175   p = 0.8608   not significant
+Trade returns      t =  0.173   p = 0.8631   not significant
+Bootstrap 95% CI on mean trade return: [-1.281%, +1.631%]
 
-MONTE CARLO ANALYSIS (10,000 simulations)
-──────────────────────────────────────────
-Median outcome:       +89%
-90th percentile:      +167%
-10th percentile:      -8%
-Probability of ruin:  4.2%
-
-REGIME ANALYSIS
-───────────────
-Low-volatility bull:  Sharpe 1.8 | Win Rate 67%  ✓ Deploy
-High-volatility:      Sharpe 0.3 | Win Rate 42%  ⚠ Reduce
-Bear/crash:           Sharpe -0.4 | Win Rate 31%  ✗ Avoid
+Configurations evaluated                    1,389
+Best in-sample Sharpe found                 0.987
+Sharpe expected from chance alone           1.748
 
 TRANSACTION COST SENSITIVITY
-─────────────────────────────
-Break-even cost:      0.22% per trade
-Current est. cost:    0.12% per trade
-Alpha margin:         10 basis points
+────────────────────────────────────────────
+Return at zero brokerage      +10.75%
+Break-even brokerage           0.0959% per leg
+Brokerage actually applied     0.1000% per leg
+Alpha margin                      -0.4 basis points
 
-vs BENCHMARK (Nifty 50 buy-and-hold)
-──────────────────────────────────────
-Strategy CAGR:        11.1%
-Nifty 50 CAGR:        9.3%
-Outperformance:       +1.8% annualized
-
-VERDICT
-───────
-Viable with regime filter applied. Deploy only in
-low-volatility bull regimes. Reduce or exit during
-high-volatility and bear regimes.
+A genuine gross edge exists and is consumed entirely by
+trading friction, with 0.4 bps to spare against the trader.
 ════════════════════════════════════════════
 ```
+
+> **Reading this result.** Three independent lines of evidence agree: the walk-forward shows the
+> edge does not survive out of sample, the deflated Sharpe shows the best result found across 1,389
+> configurations is below what chance would produce, and the cost analysis shows the gross edge is
+> smaller than the brokerage. A backtester that stopped at the equity curve would have shown a
+> roughly flat line and left the question open.
 
 ---
 
@@ -447,6 +548,7 @@ high-volatility and bear regimes.
 quant-strategy-research/
 │
 ├── config.py                          ← Single shared config file
+├── backtest.py                        ← Shared engine: signals, execution, metrics
 ├── requirements.txt                   ← Python dependencies
 ├── README.md
 ├── .gitignore
@@ -475,10 +577,28 @@ quant-strategy-research/
 │   └── cost_sensitivity.pkl
 │
 └── report/                            ← Generated charts & PDF (gitignored)
+    ├── equity_curve.png
+    ├── drawdown.png
+    ├── walk_forward_equity.png
+    ├── regimes.png
+    ├── monte_carlo.png
+    ├── optuna_comparison.png
+    ├── cost_sensitivity.png
     └── strategy_research_report.pdf
 ```
 
 **Data flow:** Each notebook saves `.pkl` artifacts to `data/`. The next notebook loads them. This means you can run notebooks independently without re-running everything from scratch.
+
+**Why `backtest.py` is a module and not notebook code.** Walk-forward validation (03) re-runs the
+backtest once per parameter set per window, and Bayesian optimisation (06) runs it 150 times per
+study — together well over a thousand invocations of identical logic. Keeping signal generation,
+the execution simulator, and the metric calculations in one importable module means that logic is
+written once and cannot drift between notebooks. The notebooks stay readable: each one is the
+narrative of a single research question, not a re-implementation of the engine.
+
+**Execution convention.** A signal computed from a bar's *close* is filled at the *next* bar's
+**open**. Filling at the same close would assume knowledge of a price not yet observed when the
+decision was made — the look-ahead bias this project exists to detect.
 
 ---
 
