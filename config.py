@@ -37,6 +37,12 @@ MACD_SIGNAL = 9
 WF_TRAIN_MONTHS = 18
 WF_TEST_MONTHS  = 6
 
+# --- Regime Detection (HMM) ---
+HMM_STATES     = 3                # Bull / Choppy / Bear
+HMM_VOL_WINDOW = 20               # Rolling window for the volatility feature
+HMM_ITERATIONS = 1000             # Max EM iterations
+RANDOM_SEED    = 42               # Fixes HMM init — EM is stochastic
+
 # --- Monte Carlo ---
 MC_SIMULATIONS   = 10_000
 MC_RUIN_THRESHOLD = 0.50          # Portfolio drops below 50% of start → ruin
