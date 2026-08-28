@@ -17,7 +17,7 @@ RISK_FREE_RATE   = 0.06           # 6% annualised (India)
 
 # --- Strategy Selection ---
 # Options: "MA" | "RSI" | "MACD"
-STRATEGY = "RSI"
+STRATEGY = "MACD"
 
 # --- MA Crossover Parameters ---
 MA_SHORT  = 20
